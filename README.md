@@ -19,7 +19,7 @@ Inspired by the signal-tracking idea on the Flipper One. Useful for checking you
 
 ## Install
 
-Witin Termux, run:
+Within Termux, run:
 ```
 apt update && apt install root-repo
 apt install python tcpdump iw iproute2 play-audio git tsu
