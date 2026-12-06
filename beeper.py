@@ -16,7 +16,10 @@ G, Y, R, D, B, Z = "\033[32m", "\033[33m", "\033[31m", "\033[2m", "\033[1m", "\0
 REV = "\033[7m"
 
 def run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True).stdout
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return ""
 
 def ask_int(prompt, lo, hi, default=None):
     while True:
@@ -62,9 +65,46 @@ if "type monitor" not in run(["iw", "dev", iface, "info"]):
     else:
         sys.exit("Monitor mode is required. Exiting.")
 
-CHANS = list(range(1, 12))
+# Ask the driver/regdomain which channels this card is permitted to
+# use, Falls back to a conservative default set on any failure
+_FALLBACK_24 = list(range(1, 12))
+_FALLBACK_5 = [36, 40, 44, 48, 149, 153, 157, 161, 165]
+
+def get_supported_channels(iface):
+    chans_24, chans_5 = set(), set()
+    try:
+        info = run(["iw", "dev", iface, "info"])
+        m = re.search(r"wiphy (\d+)", info)
+        if m:
+            phy = f"phy{m.group(1)}"
+            text = run(["iw", "phy", phy, "info"])
+            for line in text.splitlines():
+                line = line.strip()
+                if not line.startswith("*") or "MHz" not in line:
+                    continue
+                if "disabled" in line.lower():
+                    continue
+                cm = re.search(r"\*\s*(\d+)(?:\.\d+)?\s*MHz\s*\[(\d+)\]", line)
+                if not cm:
+                    continue
+                freq, ch = int(cm.group(1)), int(cm.group(2))
+                if 2400 <= freq <= 2500:
+                    chans_24.add(ch)
+                elif 5000 <= freq < 5900:
+                    chans_5.add(ch)
+    except Exception:
+        pass
+    if not chans_24:
+        chans_24 = set(_FALLBACK_24)
+    if not chans_5:
+        chans_5 = set(_FALLBACK_5)
+    return sorted(chans_24), sorted(chans_5)
+
+CHANS_24, CHANS_5 = get_supported_channels(iface)
+
+CHANS = list(CHANS_24)
 if input("Also scan 5 GHz? (y/N) ").strip().lower() in ("y", "yes"):
-    CHANS += [36, 40, 44, 48, 149, 153, 157, 161, 165]
+    CHANS += CHANS_5
 
 # ---- beep files (created once, reused afterwards) ----
 TMP = os.path.join(tempfile.gettempdir(), "wt_beeps")
@@ -92,8 +132,12 @@ for f in PITCHES:
 
 def beep(freq):
     freq = max(500, min(1300, int(freq // 50 * 50)))
-    subprocess.Popen(["play-audio", beep_path(freq)],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        p = subprocess.Popen(["play-audio", beep_path(freq)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        return
+    threading.Thread(target=p.wait, daemon=True).start()
 
 # ---- state ----
 stats = {}    # mac -> {rssi, n, ch, locked, bssid, seen, probe}
@@ -107,11 +151,19 @@ cur_ch = [0]
 hop_on = threading.Event()
 hop_dwell = [0.4]
 
-def setchan(c):
+def setchan(c, only_if_hopping=False):
     with chan_lock:
-        subprocess.run(["iw", "dev", iface, "set", "channel", str(c)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        cur_ch[0] = c
+        if only_if_hopping and not hop_on.is_set():
+            return False
+        try:
+            r = subprocess.run(["iw", "dev", iface, "set", "channel", str(c)],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                cur_ch[0] = c
+                return True
+        except Exception:
+            pass
+        return False
 
 def hop():
     while True:
@@ -119,12 +171,12 @@ def hop():
             time.sleep(0.1)
             continue
         for c in CHANS:
-            with chan_lock:
-                if not hop_on.is_set():
-                    break
-                subprocess.run(["iw", "dev", iface, "set", "channel", str(c)],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                cur_ch[0] = c
+            if not hop_on.is_set():
+                break
+            ok = setchan(c, True)
+            if not ok:
+                time.sleep(0.01)  # avoid a busy loop if every channel fails
+                continue  # rejected by driver/regdomain -- move straight on
             end = time.time() + hop_dwell[0]
             while time.time() < end and hop_on.is_set():
                 time.sleep(0.02)
@@ -203,7 +255,7 @@ def handle(line):
 
     pm = pch_re.search(line)
     if pm:
-        s["ch"] = int(pm.group(1))           # authoritative: from beacon
+        s["ch"] = int(pm.group(1))
         s["locked"] = True
     elif not s["locked"]:
         fm = freq_re.search(line)
@@ -272,13 +324,12 @@ def essid(mac):
 def rkey(s):
     return -(s["rssi"] if s["rssi"] is not None else -100)
 
-def render(numbered, ap_lim, cl_lim):
+def render(numbered):
     W = min(shutil.get_terminal_size((60, 30)).columns, 110)
     ew = max(8, W - 41)
     allx = list(stats.items())
     ap_list = sorted([x for x in allx if x[0] in aps], key=lambda x: rkey(x[1]))
-    cl_list = sorted([x for x in allx if x[0] not in aps],
-                     key=lambda x: (x[1]["bssid"] is None, x[1]["bssid"] or "", rkey(x[1])))
+    cl_list = sorted([x for x in allx if x[0] not in aps], key=lambda x: rkey(x[1]))
     counts = {}
     for _, s in cl_list:
         if s["bssid"]:
@@ -299,28 +350,24 @@ def render(numbered, ap_lim, cl_lim):
     out.append(rule)
     out.append(f"{B}ACCESS POINTS{Z}")
     out.append(D + f"{'#':>2} {'MAC':<17} {'CH':>3} {'dBm':>4} {'SIG':<5} {'CLI':>4} ESSID" + Z)
-    for mac, s in ap_list[:ap_lim]:
+    for mac, s in ap_list:
         name = essid(mac) or "-"
         out.append(row(mac, s, f"{counts.get(mac, 0):>4} {name[:ew]}"))
-    if len(ap_list) > ap_lim:
-        out.append(D + f"   ... {len(ap_list) - ap_lim} more" + Z)
     out.append("")
     out.append(f"{B}CLIENTS{Z}")
     out.append(D + f"{'#':>2} {'MAC':<17} {'CH':>3} {'dBm':>4} {'SIG':<5} {'PKT':>4} CONNECTED TO" + Z)
-    for mac, s in cl_list[:cl_lim]:
+    for mac, s in cl_list:
         b = s["bssid"]
         if b:
             nm = (ssids.get(b) or "?") or "<hidden>"
-            conn = f"{nm[:max(1, ew - 9)]} {b[-8:]}"
+            conn = f"{nm[:max(1, ew - 18)]} {b}"
         elif s["probe"]:
             conn = f"{D}probing: {s['probe'][:max(1, ew - 9)]}{Z}"
         else:
             conn = f"{D}not associated{Z}"
         out.append(row(mac, s, f"{s['n']:>4} {conn}"))
-    if len(cl_list) > cl_lim:
-        out.append(D + f"   ... {len(cl_list) - cl_lim} more" + Z)
     if not cl_list:
-        out.append(D + "   (none heard yet)" + Z)
+        out.append(D + "   (none found yet)" + Z)
     return "\n".join(out), items
 
 # ---- phases ----
@@ -330,11 +377,7 @@ def do_scan():
     sys.stdout.write("\033[2J")
     try:
         while True:
-            lines = shutil.get_terminal_size((60, 30)).lines
-            avail = max(6, lines - 10)
-            ap_lim = max(2, min(avail // 3, 8))
-            cl_lim = max(3, avail - ap_lim)
-            frame, _ = render(False, ap_lim, cl_lim)
+            frame, _ = render(False)
             head = f"{B}Scanning{Z}  {D}Ctrl+C to stop and pick a target{Z}\n"
             sys.stdout.write("\033[H" + (head + frame).replace("\n", "\033[K\n") + "\033[K\033[J")
             sys.stdout.flush()
@@ -344,9 +387,9 @@ def do_scan():
     hop_on.clear()
 
 def pick():
-    sys.stdout.write("\033[2J\033[H")      # clear screen, cursor to top
+    sys.stdout.write("\033[2J\033[H")
     sys.stdout.flush()
-    frame, items = render(True, 12, 25)
+    frame, items = render(True)
     print(frame + "\n")
     if not items:
         print("Nothing found yet.")
@@ -361,7 +404,6 @@ def pick():
         print("Invalid choice.")
 
 def chan_text(c, heard):
-    # reversed = where the adapter is now; green = where the target was last heard
     txt = f"{c}"
     if c == heard:
         return REV + G + f" {txt} " + Z
@@ -375,12 +417,17 @@ def do_track(mac):
     b = s.get("bssid")
 
     hop_on.clear()
-    with chan_lock:                  # wait for any in-flight hop to finish
+    with chan_lock:
         pass
     ch = None
+    tuned = True
     if not hopping:
-        ch = chan_of(mac) or ask_int("Channel unknown, enter channel: ", 1, 196)
-        setchan(ch)
+        ch = chan_of(mac)
+        if not ch:
+            print("Error: could not determine this target's channel.")
+            time.sleep(2)
+            return
+        tuned = setchan(ch)
     track.update(mac=mac, hist=[], seen=0.0, heard_ch=None, n=0)
     if hopping:
         hop_dwell[0] = 0.3
@@ -406,7 +453,8 @@ def do_track(mac):
                 tail = f"   {D}last heard on ch {heard}{Z}" if heard else ""
                 lines.append(f"  Channel  {chan_text(cur_ch[0], heard)}{tail}")
             else:
-                lines.append(f"  Channel  {ch}")
+                note = "" if tuned else f"   {R}(unexpected error happened){Z}"
+                lines.append(f"  Channel  {ch}{note}")
             lines.append(D + "  Ctrl+C to go back" + Z)
             lines.append("")
 
@@ -443,7 +491,7 @@ def do_track(mac):
 # ---- main ----
 try:
     while True:
-        for s in stats.values():
+        for s in list(stats.values()):
             s["n"] = 0
         do_scan()
         while True:
